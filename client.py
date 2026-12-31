@@ -1,4 +1,10 @@
-"""DataRepo 下载器。直接运行 client.py，或 from client import fetch。"""
+"""DataRepo 下载器。把网页上复制的清单链接填到下方 URL 的位置。
+
+    python client.py get URL -o data
+
+    from client import fetch
+    root = fetch("URL", "data")
+"""
 
 from __future__ import annotations
 
@@ -17,13 +23,15 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 from urllib.parse import quote, unquote, urlsplit
 
 __all__ = ["fetch", "info", "list_bundles", "DataRepoError"]
 _BLOCK = 1024 * 1024
+_PIECE = 8 * _BLOCK
+_RANGE_THRESHOLD = 64 * _BLOCK
 _RETRIES = 3
 _TIMEOUT = 30
 
@@ -252,7 +260,107 @@ def _hash_file(path, progress):
     return digest
 
 
-def _receive(origin, entry, part, progress):
+def _check_range(response, path, start, stop, size):
+    if (response.getheader("Content-Range") != f"bytes {start}-{stop - 1}/{size}"
+            or response.getheader("Content-Length") != str(stop - start)):
+        raise DataRepoError("HTTP", f"{path} 返回的分段范围或长度错误。")
+
+
+class _TarStream:
+    """把连续分段送给 tarfile。最多缓冲两个分段，任一方结束都能唤醒另一方。"""
+    def __init__(self):
+        self.ready = threading.Condition()
+        self.queue = deque()
+        self.remaining = memoryview(b"")
+        self.closed = False
+
+    def write(self, data):
+        with self.ready:
+            self.ready.wait_for(lambda: self.closed or len(self.queue) < 2)
+            if not self.closed:
+                self.queue.append(data)
+                self.ready.notify()
+
+    def read(self, size):
+        if not self.remaining:
+            with self.ready:
+                self.ready.wait_for(lambda: self.queue or self.closed)
+                if not self.queue:
+                    return b""
+                self.remaining = memoryview(self.queue.popleft())
+                self.ready.notify()
+        block, self.remaining = self.remaining[:size], self.remaining[size:]
+        return block.tobytes()
+
+    def close(self):
+        with self.ready:
+            self.closed = True
+            self.ready.notify_all()
+
+
+def _ranges(origin, path, size, etag, pos, part, digest, progress, jobs, tree):
+    """每个连接只预取一个分段。乱序完成也要顺序写盘、顺序计算同一个 SHA-256。"""
+    def read_piece(conn, start, stop):
+        headers = {"Range": f"bytes={start}-{stop - 1}", "If-Range": etag}
+        for attempt in range(_RETRIES + 1):
+            progress.check()
+            try:
+                with _request(conn, path, headers) as res:
+                    if res.status == 200:
+                        return None
+                    _check_range(res, path, start, stop, size)
+                    data = _read(res, stop - start)
+                    if len(data) != stop - start:
+                        raise _Retry("分段连接提前关闭")
+                    return data
+            except _Retry as exc:
+                conn.close()
+                _retry(attempt, path, exc)
+
+    stream = unpack = None
+    pending = deque()
+    starts = iter(range(pos, size, _PIECE))
+    with ExitStack() as stack:
+        connections = [stack.enter_context(closing(_connection(origin))) for _ in range(jobs)]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=jobs + 1))
+        out = stack.enter_context(part.open("ab" if pos else "wb"))
+
+        def schedule(conn):
+            start = next(starts, None)
+            if start is not None:
+                stop = min(start + _PIECE, size)
+                pending.append((conn, pool.submit(read_piece, conn, start, stop)))
+
+        for conn in connections:
+            schedule(conn)
+        while pending:
+            conn, future = pending.popleft()
+            block = future.result()
+            if block is None:
+                # 服务器忽略了 Range。不能把 200 的完整响应当作分段拼进文件。
+                if stream is not None:
+                    raise DataRepoError("CHANGED", "分段下载期间服务端响应发生变化，请重试。")
+                progress.show("服务器未提供分段，改用单连接重新下载。")
+                progress.add(-pos, reused=True)
+                return False, None
+            progress.check()
+            schedule(conn)
+            # 只对从头下载的单个未压缩 TAR 启用流式解包，结果仍须等摘要通过。
+            if tree is not None and pos == 0 and block[257:262] == b"ustar":
+                progress.show("同步解包到临时目录。")
+                stream = stack.enter_context(closing(_TarStream()))
+                unpack = pool.submit(_extract, stream, tree)
+                unpack.add_done_callback(lambda _: stream.close())
+            out.write(block)
+            digest.update(block)
+            if stream is not None:
+                stream.write(block)
+            pos += len(block)
+            progress.add(len(block))
+    return True, unpack
+
+
+def _receive(origin, entry, part, progress, jobs, tree):
     """只把连续前缀留在 .part 中，即使进程被打断，下次也能从其长度继续。"""
     path = "/rawdata/" + quote(entry["tar_path"])
     size, expected = entry["size"], entry["sha256"]
@@ -269,6 +377,13 @@ def _receive(origin, entry, part, progress):
     if pos:
         progress.show(f"已保留 {pos:,} 字节  {entry['tar_path']}")
         progress.add(pos, reused=True)
+    unpack = None
+    if jobs > 1 and size - pos >= _RANGE_THRESHOLD:
+        ok, unpack = _ranges(origin, path, size, etag, pos, part, digest, progress, jobs, tree)
+        if ok:
+            pos = size
+        else:
+            pos, digest = 0, hashlib.sha256()
     for attempt in range(_RETRIES + 1):
         progress.check()
         if pos == size and part.exists():
@@ -278,8 +393,9 @@ def _receive(origin, entry, part, progress):
             headers = {"Range": f"bytes={pos}-", "If-Range": etag} if pos else {}
             with _request(conn, path, headers) as res:
                 if res.status == 206:
-                    if not pos or res.getheader("Content-Range") != f"bytes {pos}-{size - 1}/{size}":
-                        raise DataRepoError("HTTP", f"{path} 返回的分段范围错误。")
+                    if not pos:
+                        raise DataRepoError("HTTP", f"{path} 意外返回部分内容。")
+                    _check_range(res, path, pos, size, size)
                 else:
                     # 服务器可能忽略 Range 或版本已变，绝不能把 200 拼在已有数据之后。
                     if pos:
@@ -305,25 +421,38 @@ def _receive(origin, entry, part, progress):
     if pos != size or digest.hexdigest() != expected:
         part.unlink(missing_ok=True)
         raise DataRepoError("INTEGRITY", f"{entry['tar_path']} 的 SHA-256 不匹配，已丢弃坏文件。")
-    return part
+    if unpack is not None:
+        unpack.result()
+    return part, unpack is not None
 
 
 class _TarInfo(tarfile.TarInfo):
     @classmethod
-    def frombuf(cls, buf, encoding, errors):
+    def fromtarfile(cls, archive):
         # tarfile.next() 会将首个成员之后的损坏头视为正常结束。
         try:
-            return super().frombuf(buf, encoding, errors)
+            return super().fromtarfile(archive)
         except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError) as exc:
             raise tarfile.ReadError(str(exc)) from exc
+
+
+def _mkdir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    # Windows 的 Path 比较和 mkdir 都会把 Train 与 train 当成同一路径。
+    if os.name == "nt" and str(path.resolve(strict=True)) != str(path):
+        raise DataRepoError("CONFLICT", f"目录名大小写或路径别名冲突：{path.name}")
 
 
 def _extract(archive, dest):
     """仅在全新暂存目录创建普通文件和目录，不释放链接、设备或权限位。"""
     previous = None
     try:
-        with tarfile.open(archive, "r:*", encoding="utf-8", errors="strict", tarinfo=_TarInfo) as tf:
-            while (member := tf.next()) is not None:
+        if isinstance(archive, _TarStream):
+            source = {"fileobj": archive, "mode": "r|", "bufsize": 128 * 1024}
+        else:
+            source = {"name": archive, "mode": "r:*"}
+        with tarfile.open(**source, encoding="utf-8", errors="strict", tarinfo=_TarInfo) as tf:
+            for member in tf:
                 tf.members.clear()
                 path = PurePosixPath(member.name)
                 if not path.parts and member.isdir():
@@ -332,18 +461,21 @@ def _extract(archive, dest):
                     raise DataRepoError("ARCHIVE", f"包内路径不安全或本机无法表示：{member.name!r}")
                 target = dest.joinpath(*path.parts)
                 if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
+                    _mkdir(target)
                     continue
-                if not member.isfile() or member.size < 0:
+                if not member.isfile() or member.size < 0 or member.sparse is not None:
                     raise DataRepoError("ARCHIVE", f"仅支持普通文件和目录：{member.name!r}")
-                if target.parent != previous:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    previous = target.parent
+                if str(target.parent) != previous:
+                    _mkdir(target.parent)
+                    previous = str(target.parent)
                 with tf.extractfile(member) as src, target.open("xb") as out:
                     shutil.copyfileobj(src, out, _BLOCK)
     except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
         raise DataRepoError("CONFLICT", f"包内文件路径冲突：{member.name!r}") from exc
-    except (tarfile.TarError, EOFError, ValueError, OverflowError, RecursionError) as exc:
+    except (DataRepoError, OSError):
+        raise
+    except Exception as exc:
+        # 各版本 Python 支持的可选压缩模块不同，解码错误不一定继承 TarError。
         raise DataRepoError("ARCHIVE", f"无法解包：{exc}") from exc
 
 
@@ -371,6 +503,25 @@ def _lock(path):
 
 def _identity(st):
     return [st.st_dev, st.st_ino, st.st_mtime_ns]
+
+
+@contextmanager
+def _workspace(state, key):
+    """持锁后清理同一任务强制退出时留下的解包目录。可续传的 .part 始终放在外面。"""
+    prefix = f"work-{key}-"
+    for path in state.glob(prefix + "*"):
+        st = path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or _reparse(st) or not st.st_ino:
+            continue
+        marker = path / ".owner"
+        expected = f"{st.st_dev}:{st.st_ino}".encode()
+        if _plain_file(marker) and marker.read_bytes() == expected:
+            shutil.rmtree(path)
+    with tempfile.TemporaryDirectory(dir=state, prefix=prefix) as tmp:
+        path = Path(tmp)
+        st = path.stat()
+        (path / ".owner").write_bytes(f"{st.st_dev}:{st.st_ino}".encode())
+        yield path
 
 
 def _is_ready(target, state, signature, *, optional=False):
@@ -417,10 +568,10 @@ def _prepare(entries, obtain, jobs, tree, status):
                 schedule()
             while pending:
                 entry, future = pending.popleft()
-                part = future.result()
+                part, unpacked = future.result()
                 parts.append(part)
                 schedule()
-                if tree is not None:
+                if tree is not None and not unpacked:
                     status.show(f"解包  {entry['tar_path']}")
                     _extract(part, tree)
         finally:
@@ -430,12 +581,20 @@ def _prepare(entries, obtain, jobs, tree, status):
     return parts
 
 
+def _local_archive(archives, entry):
+    path = archives / entry["tar_path"]
+    st = _plain_file(path)
+    if not st or st.st_size != entry["size"] or path.resolve() != path:
+        raise DataRepoError("INTEGRITY", f"本地归档缺失或已变化：{path}")
+    return path
+
+
 def _publish_archives(entries, parts, packs, archives, state, tar_id):
     moved = []
     try:
         for entry, part in zip(entries, parts):
             target = packs / entry["tar_path"]
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir(target.parent)
             if target.exists():
                 raise DataRepoError("CONFLICT", f"TAR 路径冲突：{target}")
             part.rename(target)
@@ -475,31 +634,39 @@ def _install(url, manifest, output, jobs, keep, extract, progress):
         have_raw = _is_ready(archives, state, tar_id, optional=not raw)
         need_raw = raw and not have_raw
         if not need_data and not need_raw:
+            if raw:
+                for entry in entries:
+                    _local_archive(archives, entry)
             result["cached"] = True
             status.show("复用本地已完成的下载。")
             return result
+
+        # 优先并行不同 TAR，剩余并发名额才分给单个大文件，避免嵌套并发相乘。
+        budget = jobs or 4
+        parallel_files = min(budget, max(1, len(entries)))
+        lanes = budget // parallel_files
 
         def obtain(entry):
             status.check()
             path = entry["tar_path"]
             if have_raw:
-                part = archives / path
-                if (part.resolve() != part or not _plain_file(part)
-                        or _hash_file(part, status).hexdigest() != entry["sha256"]):
+                part = _local_archive(archives, entry)
+                if _hash_file(part, status).hexdigest() != entry["sha256"]:
                     raise DataRepoError("INTEGRITY", f"本地归档已变化：{part}")
                 status.add(entry["size"], reused=True)
-                return part
+                return part, False
             part = state / f"{key}-{_key(path)}-{entry['sha256']}.part"
-            return _receive(origin, entry, part, status)
+            stream_to = tree if need_data and len(entries) == 1 else None
+            return _receive(origin, entry, part, status, lanes, stream_to)
 
         status.show(f"{name}  {len(entries)} 个 TAR  {status.total / _BLOCK:.1f} MiB")
-        with tempfile.TemporaryDirectory(dir=state) as tmp:
-            tree = Path(tmp) / "data"
+        with _workspace(state, key) as tmp:
+            tree = tmp / "data"
             tree.mkdir()
-            parts = _prepare(entries, obtain, jobs or 4, tree if need_data else None, status)
+            parts = _prepare(entries, obtain, parallel_files, tree if need_data else None, status)
             result["verified"] = True
             if need_raw:
-                packs = Path(tmp) / "archives"
+                packs = tmp / "archives"
                 packs.mkdir()
                 _publish_archives(entries, parts, packs, archives, state, tar_id)
             if need_data:

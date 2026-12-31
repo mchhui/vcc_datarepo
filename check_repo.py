@@ -157,7 +157,7 @@ def _index_entries(db: sqlite3.Connection, source: Path) -> int:
     ) as archive:
         # 压缩包的 offset_data 指向解压后的数据流，不能用于磁盘定位。
         uncompressed = archive.fileobj is stream
-        while (item := archive.next()) is not None:
+        for item in archive:
             archive.members.clear()  # 不在内存中累积整个 TAR 的文件头。
             path = PurePosixPath(item.name)
             if path.is_absolute() or ".." in path.parts:
