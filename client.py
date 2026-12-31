@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import sys
 import tarfile
@@ -22,8 +23,8 @@ import tempfile
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 from urllib.parse import quote, unquote, urlsplit
@@ -72,22 +73,26 @@ class _Retry(Exception):
 
 
 @contextmanager
-def _request(conn, path: str, headers: dict):
+def _request(conn, path: str, headers: dict, progress=None):
     try:
         conn.request("GET", path, headers=headers)
-        response = conn.getresponse()
     except (OSError, http.client.HTTPException) as exc:
         raise _Retry(str(exc)) from exc
-    with response:
-        if response.status in (408, 429, 500, 502, 503, 504):
-            raise _Retry(f"HTTP {response.status}")
-        if response.status == 409:
-            raise DataRepoError("CHANGED", "服务端文件已变化，请重新获取清单后再试。")
-        if response.status not in (200, 206):
-            raise DataRepoError("HTTP", f"HTTP {response.status}  {path}")
-        if response.getheader("Content-Encoding", "identity").lower() != "identity":
-            raise DataRepoError("HTTP", "服务端返回了非预期的内容编码。")
-        yield response
+    with progress.track(conn.sock) if progress else nullcontext():
+        try:
+            response = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            raise _Retry(str(exc)) from exc
+        with response:
+            if response.status in (408, 429, 500, 502, 503, 504):
+                raise _Retry(f"HTTP {response.status}")
+            if response.status == 409:
+                raise DataRepoError("CHANGED", "服务端文件已变化，请重新获取清单后再试。")
+            if response.status not in (200, 206):
+                raise DataRepoError("HTTP", f"HTTP {response.status}  {path}")
+            if response.getheader("Content-Encoding", "identity").lower() != "identity":
+                raise DataRepoError("HTTP", "服务端返回了非预期的内容编码。")
+            yield response
 
 
 def _read(response, size=None):
@@ -110,8 +115,7 @@ def _object(pairs):
     return obj
 
 
-def _json(url):
-    origin, path = _location(url)
+def _json(origin, path):
     for attempt in range(_RETRIES + 1):
         conn = _connection(origin)
         try:
@@ -156,7 +160,7 @@ def list_bundles(url: str) -> list[dict]:
     origin, path = _location(url)
     if path not in ("/", "/index.json"):
         raise DataRepoError("URL", "请传入仓库根地址或 index.json 地址。")
-    items = _json(origin + "/index.json")
+    items = _json(origin, "/index.json")
     if not isinstance(items, list):
         raise DataRepoError("MANIFEST", "总清单应为 JSON 数组。")
     for item in items:
@@ -171,9 +175,18 @@ def list_bundles(url: str) -> list[dict]:
 
 def info(url: str) -> dict:
     """读取并校验单个资源包的清单，不下载 TAR。"""
-    item = _json(url)
+    origin, request_path = _location(url)
+    path = unquote(request_path.partition("?")[0])
+    # 搞混 TAR、网页、总清单的链接很常见，不能把一个大归档当成 JSON 读进内存。
+    if path in ("/", "/index.json"):
+        raise DataRepoError("URL", f"请先运行 python client.py list {origin} 获取具体的清单链接。")
+    filename = path.rsplit("/", 1)[-1]
+    if (not filename.endswith(".json") or not _segment(filename[:-5])
+            or path.startswith(("/rawdata/", "/inside/", "/browse/"))):
+        raise DataRepoError("URL", "请复制资源包中 .json 文件旁的清单链接。")
+    item = _json(origin, request_path)
     _basic_fields(item, {"bundle_name", "path", "description", "rawdata_list"})
-    if unquote(urlsplit(url).path.rsplit("/", 1)[-1]) != item["bundle_name"] + ".json":
+    if filename != item["bundle_name"] + ".json":
         raise DataRepoError("MANIFEST", "清单文件名与包名不一致。")
     desc = item["description"]
     if not isinstance(desc, str) or not desc.strip() or re.search(r"[\x00\ud800-\udfff]", desc):
@@ -206,6 +219,35 @@ class _Progress:
         self.completed = 0
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.active = set()
+
+    @contextmanager
+    def track(self, sock):
+        with self.lock:
+            self.check()
+            self.active.add(sock)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active.discard(sock)
+
+    def cancel(self):
+        # HTTP 工作线程可能正在等待远端送数据，主动唤醒阻塞的读取。
+        self.stop.set()
+        with self.lock:
+            for sock in self.active:
+                try:
+                    if os.name == "nt":
+                        # Windows 上 shutdown 不能唤醒正在 select 的读取。HTTPResponse
+                        # 仍持有 makefile 引用，单独调用 sock.close() 也不会立即关闭。
+                        fd = sock.detach()
+                        if fd != -1:
+                            socket.close(fd)
+                    else:
+                        sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def check(self):
         if self.stop.is_set():
@@ -260,6 +302,18 @@ def _hash_file(path, progress):
     return digest
 
 
+def _archive_stamp(path):
+    st = _plain_file(path)
+    if st is None:
+        raise DataRepoError("INTEGRITY", f"本地归档已消失：{path}")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _check_stamp(path, expected):
+    if _archive_stamp(path) != expected:
+        raise DataRepoError("INTEGRITY", f"处理期间本地归档已变化：{path}")
+
+
 def _check_range(response, path, start, stop, size):
     if (response.getheader("Content-Range") != f"bytes {start}-{stop - 1}/{size}"
             or response.getheader("Content-Length") != str(stop - start)):
@@ -305,7 +359,7 @@ def _ranges(origin, path, size, etag, pos, part, digest, progress, jobs, tree):
         for attempt in range(_RETRIES + 1):
             progress.check()
             try:
-                with _request(conn, path, headers) as res:
+                with _request(conn, path, headers, progress) as res:
                     if res.status == 200:
                         return None
                     _check_range(res, path, start, stop, size)
@@ -315,6 +369,7 @@ def _ranges(origin, path, size, etag, pos, part, digest, progress, jobs, tree):
                     return data
             except _Retry as exc:
                 conn.close()
+                progress.check()
                 _retry(attempt, path, exc)
 
     stream = unpack = None
@@ -377,6 +432,7 @@ def _receive(origin, entry, part, progress, jobs, tree):
     if pos:
         progress.show(f"已保留 {pos:,} 字节  {entry['tar_path']}")
         progress.add(pos, reused=True)
+    resumed = 0 < pos < size
     unpack = None
     if jobs > 1 and size - pos >= _RANGE_THRESHOLD:
         ok, unpack = _ranges(origin, path, size, etag, pos, part, digest, progress, jobs, tree)
@@ -384,6 +440,7 @@ def _receive(origin, entry, part, progress, jobs, tree):
             pos = size
         else:
             pos, digest = 0, hashlib.sha256()
+            resumed = False
     for attempt in range(_RETRIES + 1):
         progress.check()
         if pos == size and part.exists():
@@ -391,7 +448,7 @@ def _receive(origin, entry, part, progress, jobs, tree):
         conn = _connection(origin)
         try:
             headers = {"Range": f"bytes={pos}-", "If-Range": etag} if pos else {}
-            with _request(conn, path, headers) as res:
+            with _request(conn, path, headers, progress) as res:
                 if res.status == 206:
                     if not pos:
                         raise DataRepoError("HTTP", f"{path} 意外返回部分内容。")
@@ -401,6 +458,7 @@ def _receive(origin, entry, part, progress, jobs, tree):
                     if pos:
                         progress.add(-pos, reused=True)
                     pos, digest = 0, hashlib.sha256()
+                    resumed = False
                 if res.getheader("Content-Length") != str(size - pos):
                     raise DataRepoError("CHANGED", f"{path} 大小与清单不一致。")
                 with part.open("ab" if pos else "wb") as out:
@@ -415,15 +473,21 @@ def _receive(origin, entry, part, progress, jobs, tree):
                         progress.add(len(block))
             break
         except _Retry as exc:
+            progress.check()
             _retry(attempt, path, exc)
         finally:
             conn.close()
     if pos != size or digest.hexdigest() != expected:
         part.unlink(missing_ok=True)
+        if resumed:
+            # 旧断点本身可能已损坏。清除后只重试一次全新下载。
+            progress.show(f"续传校验失败，重新下载  {entry['tar_path']}")
+            progress.add(-pos, reused=True)
+            return _receive(origin, entry, part, progress, jobs, tree)
         raise DataRepoError("INTEGRITY", f"{entry['tar_path']} 的 SHA-256 不匹配，已丢弃坏文件。")
     if unpack is not None:
         unpack.result()
-    return part, unpack is not None
+    return part, unpack is not None, _archive_stamp(part)
 
 
 class _TarInfo(tarfile.TarInfo):
@@ -532,7 +596,8 @@ def _is_ready(target, state, signature, *, optional=False):
     receipt = state / (_key(target.name) + ".json")
     if stat.S_ISDIR(st.st_mode) and not _reparse(st) and _plain_file(receipt):
         try:
-            if json.loads(receipt.read_bytes()) == [signature, _identity(st)]:
+            if (json.loads(receipt.read_bytes()) == [signature, _identity(st)]
+                    and (os.name != "nt" or target.resolve(strict=True).name == target.name)):
                 return True
         except ValueError:
             pass
@@ -568,17 +633,24 @@ def _prepare(entries, obtain, jobs, tree, status):
                 schedule()
             while pending:
                 entry, future = pending.popleft()
-                part, unpacked = future.result()
-                parts.append(part)
+                # Windows 上无限期等待可能让 Ctrl+C 一直等到整个 TAR 下载完。
+                while not future.done():
+                    wait([future], timeout=0.2)
+                part, unpacked, stamp = future.result()
+                parts.append((part, stamp))
                 schedule()
                 if tree is not None and not unpacked:
                     status.show(f"解包  {entry['tar_path']}")
+                    _check_stamp(part, stamp)
                     _extract(part, tree)
         finally:
-            status.stop.set()
+            status.cancel()
             for _, future in pending:
                 future.cancel()
-    return parts
+    # 早先完成的归档可能在等待其他 TAR 时被替换，发布前统一复核。
+    for part, stamp in parts:
+        _check_stamp(part, stamp)
+    return [part for part, _ in parts]
 
 
 def _local_archive(archives, entry):
@@ -651,10 +723,11 @@ def _install(url, manifest, output, jobs, keep, extract, progress):
             path = entry["tar_path"]
             if have_raw:
                 part = _local_archive(archives, entry)
+                stamp = _archive_stamp(part)
                 if _hash_file(part, status).hexdigest() != entry["sha256"]:
                     raise DataRepoError("INTEGRITY", f"本地归档已变化：{part}")
                 status.add(entry["size"], reused=True)
-                return part, False
+                return part, False, stamp
             part = state / f"{key}-{_key(path)}-{entry['sha256']}.part"
             stream_to = tree if need_data and len(entries) == 1 else None
             return _receive(origin, entry, part, status, lanes, stream_to)
@@ -706,11 +779,13 @@ class _Parser(argparse.ArgumentParser):
 def _cli(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = _Parser(description="从 DataRepo 下载并准备资源。")
+    parser.add_argument("--json", action="store_true", help="输出机器可读的 JSON")
     cmd = parser.add_subparsers(dest="command", required=True)
     for action, help_text in (("list", "列出资源包"), ("info", "查看一份清单"), ("get", "下载资源包")):
         sub = cmd.add_parser(action, help=help_text)
         sub.add_argument("url", help="仓库根地址" if action == "list" else "清单 URL")
-        sub.add_argument("--json", action="store_true", help="输出机器可读的 JSON")
+        sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                         help="输出机器可读的 JSON")
     get = cmd.choices["get"]
     get.add_argument("-o", "--output", default=".", help="输出父目录，默认当前目录")
     get.add_argument("-j", "--jobs", type=int, help="并发上限（1 至 16），默认自动")
