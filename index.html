@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:,">
+  <title>$title</title>
+</head>
+<body>
+<table id="directory" align="left" cellpadding="2" cellspacing="0">
+  <thead>
+    <tr>
+      <th align="left" width="400">$heading</th>
+      <td align="right">
+        <form role="search" action="/" method="get">
+          <input type="search" name="q" value="$query" size="13" placeholder="搜索" aria-label="搜索目录或文件">
+        </form>
+      </td>
+    </tr>
+    <tr><td colspan="2"><hr></td></tr>
+  </thead>
+  <tbody>
+$rows
+  </tbody>
+</table>
+<table cellpadding="2" cellspacing="0" role="presentation">
+  <tr><td width="16"></td><td>
+    <button type="button" onclick="showText('/overview.txt')">大纲</button>
+    <button type="button" onclick="showText('/readme.txt')">维护文档</button>
+    <button type="button" onclick="showText('/client.py')">轻量客户端</button>
+  </td></tr>
+  <tr><td></td><td>
+    <textarea id="text" rows="24" cols="44" readonly aria-label="文档内容"></textarea>
+  </td></tr>
+</table>
+<script>
+const panel = document.getElementById("text");
+const directory = document.getElementById("directory");
+let selected;
+
+async function copyUrl(url) {
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(url);
+      return true;
+    } catch {}
+  }
+  // 普通内网 HTTP 上可能没有 Clipboard API。
+  const input = document.createElement("input");
+  input.readOnly = true;
+  input.value = url;
+  document.body.append(input);
+  try {
+    input.focus({preventScroll: true});
+    input.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    input.remove();
+  }
+}
+
+directory.addEventListener("click", async event => {
+  const link = event.target.closest("a[data-copy]");
+  if (!link) return;
+  event.preventDefault();
+  if (!await copyUrl(link.href)) {
+    window.prompt("请手动复制链接", link.href);
+    return;
+  }
+  link.textContent = "已复制";
+  setTimeout(() => { link.textContent = "复制链接"; }, 1500);
+});
+
+async function showText(url) {
+  selected = url;
+  let text;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error();
+    text = await response.text();
+  } catch {
+    text = "无法读取 " + url;
+  }
+  if (selected === url) {
+    panel.value = text;
+    panel.scrollTop = 0;
+  }
+}
+
+// 空间不足时，浏览器会将文本框换到目录下方。
+function fitPanel() {
+  const width = document.documentElement.clientWidth;
+  const remaining = width - directory.offsetWidth;
+  panel.cols = Math.max(26, Math.min(92, Math.floor(((remaining >= 360 ? remaining : width) - 68) / 8)));
+}
+fitPanel();
+window.addEventListener("resize", fitPanel);
+if (location.protocol !== "file:") showText("/overview.txt");
+
+// 兼容旧版收藏地址。常规浏览和搜索不需要 JavaScript。
+async function openBookmark() {
+  if (location.protocol === "file:") {
+    location.replace("http://127.0.0.1:8765/" + location.search + location.hash);
+    return;
+  }
+  const hash = location.hash;
+  if (hash.startsWith("#folder/")) {
+    const path = hash.slice(8);
+    location.replace(path ? "/browse/" + path + "/" : "/");
+  } else if (hash.startsWith("#bundle/")) {
+    const name = decodeURIComponent(hash.slice(8));
+    const bundles = await (await fetch("/api/bundles")).json();
+    const item = bundles.find(b => b.bundle_name === name);
+    if (item) {
+      const parts = item.path ? item.path.split("/") : [];
+      location.replace("/browse/" + [...parts, name].map(encodeURIComponent).join("/") + "/");
+    }
+  }
+}
+openBookmark();
+window.addEventListener("hashchange", openBookmark);
+</script>
+</body>
+</html>

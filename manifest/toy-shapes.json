@@ -1,0 +1,17 @@
+{
+  "bundle_name": "toy-shapes",
+  "path": "datasets/点云",
+  "description": "toy-shapes\n120 个合成点云，包含球面、立方体表面和圆环面。每个点云有 512 个点，训练集 96 个，验证集 24 个。\n\n将 points.tar 和 labels.tar 解压到同一目录即可使用。",
+  "rawdata_list": [
+    {
+      "tar_path": "toy-shapes/points.tar",
+      "sha256": "7aaaabb32406acf4a0e014446243e4f59f67be416a2c7439d08689d61d0a2627",
+      "size": 1853440
+    },
+    {
+      "tar_path": "toy-shapes/labels.tar",
+      "sha256": "bc0ec2cfeaf2bcecb963c877b9d83d53d231170ecc03f93a7bc11b7216bf68b8",
+      "size": 10240
+    }
+  ]
+}

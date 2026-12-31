@@ -1,0 +1,155 @@
+启动与更新
+
+在项目目录运行，使用 Python 3.10 或更高版本，无需安装依赖。
+
+    python serve_repo.py --verify
+
+打开 http://127.0.0.1:8765/ 。按 Ctrl+C 停止服务。
+要更新 TAR 或清单，先停止服务，改好后重新运行上面的命令。
+只改 readme.txt 或 client.py 时，再点一次对应按钮即可读取新内容。
+
+    python serve_repo.py
+    python serve_repo.py --port 9000
+
+省略 --verify 会跳过 TAR 的哈希和重复内容检查，只使用已有的目录索引。
+仍检查目录、清单格式、引用和文件大小。同大小的内容变更需要完整校验才能发现。
+默认只监听本机。--host 可指定监听地址。服务没有登录、权限分级或
+TLS，限本机或隔离的可信内网使用。
+
+
+发布资源
+
+1. 在 rawdata 下创建分组，把 TAR 放进分组。
+2. 运行 python check_repo.py，打开控制台提示的日志。
+   每行 [TAR] 后面的 JSON 对象可以直接放进 rawdata_list 数组。
+3. 在 manifest 下新建与包名同名的 JSON 清单。
+4. 运行 python serve_repo.py --verify，检查通过后会自动启动。
+
+推荐使用未压缩的 PAX 格式 TAR，文件名和路径使用 UTF-8，便于跨平台
+浏览中文目录。这是打包建议，检查器不强制要求 PAX 或 UTF-8。
+
+示例目录
+
+    rawdata/toy-shapes/points.tar
+    rawdata/toy-shapes/labels.tar
+    manifest/toy-shapes.json
+
+示例清单
+
+{
+  "bundle_name": "toy-shapes",
+  "path": "datasets/点云",
+  "description": "toy-shapes\n120 个合成点云，包含球面、立方体表面和圆环面。每个点云有 512 个点，训练集 96 个，验证集 24 个。\n\n将 points.tar 和 labels.tar 解压到同一目录即可使用。",
+  "rawdata_list": [
+    {
+      "tar_path": "toy-shapes/points.tar",
+      "sha256": "7aaaabb32406acf4a0e014446243e4f59f67be416a2c7439d08689d61d0a2627",
+      "size": 1853440
+    },
+    {
+      "tar_path": "toy-shapes/labels.tar",
+      "sha256": "bc0ec2cfeaf2bcecb963c877b9d83d53d231170ecc03f93a7bc11b7216bf68b8",
+      "size": 10240
+    }
+  ]
+}
+
+检查规则
+
+rawdata 至少有一个分组。分组里只允许直接放普通 .tar 文件，
+不能有空目录、下级目录、符号链接或目录联接。检查器不解包。
+仓库内任意两个 TAR 的 SHA-256 相同都会报错。相同文件保留一份即可，
+多份清单可引用同一个 TAR。未被引用的 TAR 不对外发布。
+
+manifest 可以为空，只允许直接放普通 .json 文件。清单使用 UTF-8，
+可带 BOM。字段和类型按示例填写，不接受缺字段、重复键、额外字段
+或非标准 JSON 常量。名称和路径区分大小写。路径用 / 分段，不能有
+空段、点号段、盘符、反斜杠或控制字符。
+
+bundle_name 必须等于清单文件名去掉最后的 .json。
+path 是虚拟父目录，空字符串表示根目录。多个资源包可以共用父目录。
+包目录是叶子。若已有 a/b/c 这个包，其他包的 path 可以是 a/b，
+不能是 a/b/c 或 a/b/c/sub。
+
+description 是必填的非空纯文本字符串。建议首行写包名，用 \n 换行。
+大纲按清单文件名排序，逐份拼接自述，中间空一行。
+自述不做标记解析，也不会自动添加包名。
+
+rawdata_list 是数组，可以为空。单份清单内不能重复引用同一路径。
+tar_path 格式为 分组/文件.tar，相对于 rawdata。
+sha256 是 64 位十六进制字符串，字母大小写均可。
+size 是以字节为单位的非负整数。两者均须与实际文件一致。
+
+
+单独检查
+
+    python check_repo.py
+    python check_repo.py "E:\workbench\python\datarepo" --log ".\check.log"
+
+默认检查脚本所在目录，每次完整检查都计算整个 TAR 的 SHA-256。
+错误同时写入控制台和日志，清单条目序号从 0 开始。
+默认在 logs 下新建 UTF-8 日志。--log 指定追加写入的日志文件，
+日志应放在 rawdata 和 manifest 以外。
+
+退出码 0 表示通过，1 表示检查发现错误，2 表示检查未能完成。
+
+
+包内目录索引
+
+python check_repo.py 和 python serve_repo.py --verify 都会在仓库的
+index 目录下生成 <SHA-256>.sqlite3，每个 TAR 一份。首次建立时另读
+归档目录信息，不解包到磁盘。多个清单引用同一个 TAR 时共用索引。
+使用 Python 自带的 SQLite，无需启动数据库服务。
+
+索引记录路径、类型、大小，以及可直接下载的文件在 TAR 中的起始偏移。
+不保存文件内容。首次完整检查会重建旧版索引。快速启动仍可使用旧索引
+浏览目录。符号链接和硬链接只标记为链接，不跟随。绝对路径和含 .. 的
+条目不展示。相同路径的文件显示最后一条。同一目录每页最多显示 200 项。
+
+出现 [INDEX_WARNING] 时查看检查日志。无法生成索引的包仍可下载。
+需要重建时，停服后删除对应的索引文件，再运行完整检查。
+替换 TAR 后，旧索引不会自动删除。
+
+
+浏览与下载
+
+点目录进入，点 ../ 返回上级。输入关键词后按回车搜索全库。
+资源包大小是其中 TAR 的总大小。同一包中 TAR 重名时显示分组名。
+点 JSON 文件名下载，点旁边的“复制链接”复制当前站点的完整下载地址。
+根目录的 index.json 是服务启动时自动生成的总清单，不需要手工维护。
+每项包含包名 bundle_name、虚拟父目录 path 和清单地址 manifest_url。
+manifest_url 从站点根目录开始，例如 /manifest/toy-shapes.json。
+只需部分资源时可先取总清单，再按地址读取所需清单。
+
+点 TAR 名称下载整个包，点旁边的“浏览”查看包内目录和文件大小。
+进入目录后，点文件名即可单独下载，也可以右键复制下载链接。
+单文件下载适用于未压缩 TAR 中的普通文件。压缩包内的文件、稀疏文件、
+链接和其他特殊条目仅供浏览。搜索框始终搜索仓库目录、包名和归档名。
+建议下载到仓库之外。续传前先确认清单中对应 TAR 的 SHA-256 未变。
+
+    curl.exe -f -C - -O http://127.0.0.1:8765/rawdata/toy-shapes/points.tar
+    curl.exe -f -C - -O http://127.0.0.1:8765/rawdata/toy-shapes/labels.tar
+
+浏览、搜索、下载无需 JavaScript。复制链接、三个文本按钮和旧版书签跳转使用
+JavaScript。双击本地 index.html 会打开本机默认端口。
+
+HTTP 只读地址，支持 GET 和 HEAD
+
+    /                              根目录
+    /?q=points.tar                 全库搜索
+    /index.json                    总清单，列出各资源包及其清单地址
+    /browse/datasets/点云/toy-shapes/   示例包
+    /inside/<包名>/<SHA-256>/       TAR 内部根目录，可接子目录和 ?page=2
+    /inside/<包名>/<SHA-256>/<文件路径>   下载包内文件，路径末尾不加 /
+    /api/bundles                   所有已发布清单组成的 JSON 数组
+    /manifest/toy-shapes.json      原始清单
+    /rawdata/toy-shapes/points.tar 支持单段 Range 和基于 ETag 的 If-Range
+    /overview.txt                  全部自述
+    /readme.txt                    本文档
+    /client.py                     轻量客户端源码，当前为空
+
+上面两个 /inside/ 地址中的 SHA-256 都是整个 TAR 的哈希值。
+单文件下载支持断点续传。Range 的起点 0 对应单个文件的第一个字节。
+
+readme.txt 和 client.py 使用项目目录中的 UTF-8 纯文本，任何能访问
+服务的人都可以读取。不要在其中存放密码或其他私密信息。
