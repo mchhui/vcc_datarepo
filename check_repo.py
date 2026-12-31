@@ -35,6 +35,7 @@ class Snapshot:
     """直接把检查过的 TAR 信息和清单交给 HTTP 服务，避免再次扫描。"""
     archives: dict[str, os.stat_result] = field(default_factory=dict)
     manifests: ManifestStore = field(default_factory=dict)
+    indexes: set[str] | None = None
 
 
 def _link_stat(info: os.stat_result) -> bool:
@@ -59,7 +60,7 @@ def same_tar(before: os.stat_result, now: os.stat_result, *, by_fd: bool = False
         and os.path.samestat(before, now)
         and before.st_size == now.st_size
         and before.st_mtime_ns == now.st_mtime_ns
-        and (by_fd or before.st_ctime_ns == now.st_ctime_ns)
+        and ((by_fd and os.name == "nt") or before.st_ctime_ns == now.st_ctime_ns)
     )
 
 
@@ -134,6 +135,16 @@ def _has_index(path: Path, sha: str) -> bool:
         return False
 
 
+class _TarInfo(tarfile.TarInfo):
+    @classmethod
+    def fromtarfile(cls, archive):
+        # 默认解析器可能把后续成员的坏文件头当成归档结尾，索引不能只截取前半段。
+        try:
+            return super().fromtarfile(archive)
+        except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError) as exc:
+            raise tarfile.ReadError(str(exc)) from exc
+
+
 def _index_entries(db: sqlite3.Connection, source: Path) -> int:
     db.execute("""CREATE TABLE entries (
         parent TEXT, name TEXT, kind TEXT, size INTEGER, data_offset INTEGER,
@@ -142,7 +153,7 @@ def _index_entries(db: sqlite3.Connection, source: Path) -> int:
     previous = ""
     skipped = 0
     with source.open("rb") as stream, tarfile.open(
-        fileobj=stream, mode="r:*", encoding="utf-8", errors="backslashreplace"
+        fileobj=stream, mode="r:*", encoding="utf-8", errors="backslashreplace", tarinfo=_TarInfo
     ) as archive:
         # 压缩包的 offset_data 指向解压后的数据流，不能用于磁盘定位。
         uncompressed = archive.fileobj is stream
@@ -195,7 +206,8 @@ def _index_tar(root: Path, path: Path, info: os.stat_result, sha: str,
             if _link_stat(index_info) or not stat.S_ISREG(index_info.st_mode):
                 raise OSError("索引必须是普通文件")
             tag = _cache_tag(str(INDEX_VERSION), index_info, sha)
-            if (index_info.st_ino and cached_tag == tag) or _has_index(target, sha):
+            # 已知指纹发生变化时直接重建。仅核对表结构发现不了错位的文件偏移。
+            if cached_tag == tag and (index_info.st_ino or _has_index(target, sha)):
                 return tag
         emit(f"生成目录索引  {location}")
         if path.resolve(strict=True) != path or not same_tar(info, path.lstat()):
@@ -337,11 +349,13 @@ def scan_rawdata(
 
     emit = progress or (lambda _: None)
     cache_path = root / "index" / "cache.sqlite3"
-    old = {} if fullcheck else _load_cache(cache_path, emit)
+    old = _load_cache(cache_path, emit)
+    if snapshot is not None:
+        snapshot.indexes = set()
     pending = []
     for name, info in tars.items():
         tag, sha, _ = old.get(name, (None, None, None))
-        if (not info.st_ino or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
+        if (fullcheck or not info.st_ino or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
                 or tag != _cache_tag(name, info, sha)):
             pending.append(name)
     emit(f"TAR 共 {len(tars)} 个，复用 {len(tars) - len(pending)} 个哈希，待计算 {len(pending)} 个")
@@ -358,9 +372,11 @@ def scan_rawdata(
         if isinstance(sha, OSError):
             error("TAR_READ_ERROR", location, f"读取文件失败：{sha}")
             continue
-        index_tag = old[name][2] if name not in hashes else None
+        index_tag = old[name][2] if name in old and old[name][1] == sha else None
         if sha and sha not in first_seen and index_log is not None:
             index_tag = _index_tar(root, path, info, sha, index_log, index_tag)
+            if index_tag is not None and snapshot is not None:
+                snapshot.indexes.add(sha)
         # SHA-256 或索引生成期间的换包不能被写回缓存。
         try:
             if sha is None or not same_tar(info, path.lstat()):

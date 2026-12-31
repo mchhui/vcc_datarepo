@@ -94,7 +94,7 @@ class DirectoryIndex:
             url = "/rawdata/" + tar
             archive = archives[url]
             inside = ""
-            if archive.index_path.is_file():
+            if archive.index_info is not None:
                 inside = f"/inside/{name}/{item['sha256'].lower()}/"
                 self.inside[inside] = (folder, display, archive)
             files[display] = Entry(url, item["size"], inside)
@@ -145,8 +145,8 @@ class DirectoryIndex:
                 or (parent and any(p in ("", ".", "..") for p in parent.split("/")))):
             return None
         now = archive.path.lstat()
-        if (not os.path.samestat(now, archive.info) or now.st_mtime_ns != archive.info.st_mtime_ns
-                or now.st_size != archive.info.st_size):
+        if (not check_repo.same_tar(archive.info, now) or archive.index_info is None
+                or not check_repo.same_tar(archive.index_info, archive.index_path.lstat())):
             raise OSError("文件已变化")
         limit = 200
         up = folder_url(folder)
@@ -206,6 +206,7 @@ class Archive:
     info: os.stat_result
     etag: str
     index_path: Path
+    index_info: os.stat_result | None
 
 
 @dataclass(frozen=True)
@@ -258,8 +259,16 @@ class Catalog:
                 if (not check_repo.same_tar(snapshot.archives[item["tar_path"]], info)
                         or info.st_size != item["size"] or path.resolve(strict=True) != path):
                     raise ValueError(f"加载期间文件已变化：{path}")
-                index_path = root / "index" / (item["sha256"].lower() + ".sqlite3")
-                self.archives[url] = Archive(path, info, self._tag(item), index_path)
+                sha = item["sha256"].lower()
+                index_path = root / "index" / (sha + ".sqlite3")
+                index_info = None
+                if snapshot.indexes is None or sha in snapshot.indexes:
+                    try:
+                        if index_path.is_file() and not check_repo.is_link(index_path):
+                            index_info = index_path.lstat()
+                    except OSError:
+                        pass  # 索引不可用时仍提供 TAR 下载。
+                self.archives[url] = Archive(path, info, self._tag(item), index_path, index_info)
             self.index.add(manifest, len(source), self.archives)
         # 根目录中的总清单由当前快照生成，无需管理员维护第二份文件。
         self.listing = json.dumps(listing, ensure_ascii=False, indent=2).encode()
@@ -373,9 +382,7 @@ class Handler(BaseHTTPRequestHandler):
 
         with stream:
             now = os.fstat(stream.fileno())
-            before = archive.info
-            if (not os.path.samestat(now, before) or now.st_size != before.st_size
-                    or now.st_mtime_ns != before.st_mtime_ns):
+            if not check_repo.same_tar(archive.info, now, by_fd=True):
                 return self.send_error(409, "File changed; reload the repository")
 
             # 所有 HTTP 长度、范围和 ETag 都针对实际下载的文件。
