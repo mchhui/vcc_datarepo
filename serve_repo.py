@@ -219,20 +219,22 @@ class Download:
 class Catalog:
     """加载一次只读快照。URL 仅用于查表，不接受任意磁盘路径。"""
 
-    def __init__(self, root: Path, verify: bool):
-        errors = []
+    def __init__(self, root: Path, verify: bool, *, check: bool = False, jobs: int = 1):
+        snapshot = check_repo.Snapshot()
+        bundles = snapshot.manifests
+        if verify or check:
+            if check_repo.run_logged(root, fullcheck=verify, jobs=jobs, snapshot=snapshot):
+                raise ValueError("仓库检查不通过，详见检查日志")
+        else:
+            errors = []
 
-        def report(code, location, detail):
-            errors.append(f"[{code}] {location}  {detail}")
+            def report(code, location, detail):
+                errors.append(f"[{code}] {location}  {detail}")
 
-        files = check_repo.scan_rawdata(
-            root, report, lambda p: print(f"计算 SHA-256  {p}", flush=True),
-            verify_hashes=verify, index_log=print if verify else None,
-        )
-        bundles: check_repo.ManifestStore = {}
-        check_repo.check_manifests(root, files, report, store=bundles)
-        if errors:
-            raise ValueError("\n".join(errors))
+            files = check_repo.scan_rawdata(root, report, verify_hashes=False, snapshot=snapshot)
+            check_repo.check_manifests(root, files, report, store=bundles)
+            if errors:
+                raise ValueError("\n".join(errors))
 
         self.index = DirectoryIndex()
         self.api = json.dumps([m for m, _ in bundles.values()], ensure_ascii=False).encode()
@@ -253,7 +255,8 @@ class Catalog:
                     continue
                 path = root / "rawdata" / item["tar_path"]
                 info = path.stat()
-                if info.st_size != item["size"] or path.resolve(strict=True) != path:
+                if (not check_repo.same_tar(snapshot.archives[item["tar_path"]], info)
+                        or info.st_size != item["size"] or path.resolve(strict=True) != path):
                     raise ValueError(f"加载期间文件已变化：{path}")
                 index_path = root / "index" / (item["sha256"].lower() + ".sqlite3")
                 self.archives[url] = Archive(path, info, self._tag(item), index_path)
@@ -444,18 +447,24 @@ def main() -> int:
     parser.add_argument("repo", nargs="?", type=Path, default=HERE, help="仓库根目录，默认脚本所在目录")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
     parser.add_argument("--port", type=int, default=8765, help="HTTP 端口，默认 8765")
-    parser.add_argument("--verify", action="store_true", help="启动前检查 TAR 的 SHA-256 和重复内容，生成缺少的目录索引")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="启动前增量检查并生成缺少的目录索引")
+    mode.add_argument("--verify", action="store_true", help="启动前完整检查，重算所有 TAR 的 SHA-256")
+    check_repo.add_jobs_option(parser)
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("端口必须在 0 到 65535 之间")
+    if args.jobs != 1 and not (args.check or args.verify):
+        parser.error("-j 需配合 --check 或 --verify 使用")
     try:
         root = args.repo.resolve(strict=True)
-        catalog = Catalog(root, args.verify)
+        catalog = Catalog(root, args.verify, check=args.check, jobs=args.jobs)
         with RepoServer((args.host, args.port), catalog) as server:
             host, port = server.server_address
             print(f"DataRepo  http://{host}:{port}/  {root}", flush=True)
+            status = "完整检查通过" if args.verify else "增量检查通过" if args.check else "快速加载，未重算 SHA-256"
             print(f"{len(catalog.manifests)} 个资源包，{len(catalog.archives)} 个 TAR。"
-                  f"{'已完整核验' if args.verify else '快速加载，未重算 SHA-256'}。按 Ctrl+C 停止。", flush=True)
+                  f"{status}。按 Ctrl+C 停止。", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         print("已停止。")

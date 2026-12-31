@@ -2,17 +2,22 @@
 
 在项目目录运行，使用 Python 3.10 或更高版本，无需安装依赖。
 
-    python serve_repo.py --verify
+    python serve_repo.py --check
 
 打开 http://127.0.0.1:8765/ 。按 Ctrl+C 停止服务。
 要更新 TAR 或清单，先停止服务，改好后重新运行上面的命令。
 只改 readme.txt 或 client.py 时，再点一次对应按钮即可读取新内容。
 
+    python serve_repo.py --check --port 9000
+    python serve_repo.py --verify
     python serve_repo.py
-    python serve_repo.py --port 9000
 
-省略 --verify 会跳过 TAR 的哈希和重复内容检查，只使用已有的目录索引。
-仍检查目录、清单格式、引用和文件大小。同大小的内容变更需要完整校验才能发现。
+日常推荐 --check，启动前执行增量检查。首次自动计算全部 TAR 的哈希。
+--verify 强制重算每个 TAR 的 SHA-256。两种模式都生成缺少的目录索引，
+检查通过后直接使用这次检查的结果开服，无需再单独跑一次检查脚本。
+不带这两个选项时只读加载，核对目录、清单、引用和大小，跳过哈希与
+重复内容检查，也不会生成缺少的索引。适用于已检查的只读仓库。
+
 默认只监听本机。--host 可指定监听地址。服务没有登录、权限分级或
 TLS，限本机或隔离的可信内网使用。
 
@@ -23,7 +28,7 @@ TLS，限本机或隔离的可信内网使用。
 2. 运行 python check_repo.py，打开控制台提示的日志。
    每行 [TAR] 后面的 JSON 对象可以直接放进 rawdata_list 数组。
 3. 在 manifest 下新建与包名同名的 JSON 清单。
-4. 运行 python serve_repo.py --verify，检查通过后会自动启动。
+4. 运行 python serve_repo.py --check，检查通过后会自动启动。
 
 推荐使用未压缩的 PAX 格式 TAR，文件名和路径使用 UTF-8，便于跨平台
 浏览中文目录。这是打包建议，检查器不强制要求 PAX 或 UTF-8。
@@ -84,30 +89,40 @@ size 是以字节为单位的非负整数。两者均须与实际文件一致。
 单独检查
 
     python check_repo.py
-    python check_repo.py "E:\workbench\python\datarepo" --log ".\check.log"
+    python check_repo.py --fullcheck
+    python check_repo.py --fullcheck -j 4
+    python check_repo.py "E:\datarepo" --log ".\check.log"
 
-默认检查脚本所在目录，每次完整检查都计算整个 TAR 的 SHA-256。
+默认检查脚本所在目录。每次都核对目录结构、清单、引用、大小、摘要和
+重复内容。增量检查会按路径、设备、文件标识、大小和时间戳复用上次
+实测的 SHA-256。新增、变化或没有可靠缓存的文件会重新读取。
+缓存位于 index/cache.sqlite3，停服后可删除，下次自动生成。
+原位改写后若文件属性都没变，增量检查可能漏检。怀疑数据损坏、
+从备份恢复或需要全面复核时，用 --fullcheck 逐字节重算所有 TAR 的摘要。
+
+-j 控制并行计算哈希的 TAR 数量，可选 1 到 32，默认 1。机械硬盘建议
+保持默认值，SSD 可试 2 或 4。开服时可与 --check 或 --verify 一起使用。
 错误同时写入控制台和日志，清单条目序号从 0 开始。
 默认在 logs 下新建 UTF-8 日志。--log 指定追加写入的日志文件，
-日志应放在 rawdata 和 manifest 以外。
+日志应放在 rawdata、manifest 和 index 以外。
 
 退出码 0 表示通过，1 表示检查发现错误，2 表示检查未能完成。
 
 
 包内目录索引
 
-python check_repo.py 和 python serve_repo.py --verify 都会在仓库的
+单独检查或带 --check、--verify 开服时，程序会在仓库的
 index 目录下生成 <SHA-256>.sqlite3，每个 TAR 一份。首次建立时另读
 归档目录信息，不解包到磁盘。多个清单引用同一个 TAR 时共用索引。
 使用 Python 自带的 SQLite，无需启动数据库服务。
 
 索引记录路径、类型、大小，以及可直接下载的文件在 TAR 中的起始偏移。
-不保存文件内容。首次完整检查会重建旧版索引。快速启动仍可使用旧索引
+不保存文件内容。首次检查会重建旧版索引。只读启动仍可使用旧索引
 浏览目录。符号链接和硬链接只标记为链接，不跟随。绝对路径和含 .. 的
 条目不展示。相同路径的文件显示最后一条。同一目录每页最多显示 200 项。
 
 出现 [INDEX_WARNING] 时查看检查日志。无法生成索引的包仍可下载。
-需要重建时，停服后删除对应的索引文件，再运行完整检查。
+需要重建时，停服后删除对应的索引文件，再运行 python check_repo.py。
 替换 TAR 后，旧索引不会自动删除。
 
 

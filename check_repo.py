@@ -12,17 +12,29 @@ import stat
 import sys
 import tarfile
 import tempfile
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from threading import Event, Lock
+from time import monotonic
 from typing import Callable, TextIO
 
 ReportError = Callable[[str, str, str], None]
-# 相对 rawdata 的路径 -> (字节数, SHA-256)，跨清单复用，不沿用上次运行的结果。
+# 相对 rawdata 的路径 -> (字节数, SHA-256)，仅服务直接加载时摘要为 None。
 Inventory = dict[str, tuple[int, str | None]]
-# Web 服务使用同一次解析得到的清单和原始字节，避免读取另一份更新中的文件。
 ManifestStore = dict[str, tuple[dict, bytes]]
+# TAR 元数据指纹、实测 SHA-256、目录索引指纹。仅用于复用可重建的结果。
+HashCache = dict[str, tuple[bytes, str, bytes | None]]
 INDEX_VERSION = 2
+
+
+@dataclass
+class Snapshot:
+    """直接把检查过的 TAR 信息和清单交给 HTTP 服务，避免再次扫描。"""
+    archives: dict[str, os.stat_result] = field(default_factory=dict)
+    manifests: ManifestStore = field(default_factory=dict)
 
 
 def _link_stat(info: os.stat_result) -> bool:
@@ -39,32 +51,70 @@ def is_link(path: Path) -> bool:
         return False
 
 
-def _hash_tar(path: Path, before: os.stat_result) -> str | None:
-    def unchanged(info: os.stat_result) -> bool:
-        return (
-            stat.S_ISREG(info.st_mode)
-            and not _link_stat(info)
-            and os.path.samestat(before, info)
-            and (before.st_size, before.st_mtime_ns) == (info.st_size, info.st_mtime_ns)
-        )
+def same_tar(before: os.stat_result, now: os.stat_result, *, by_fd: bool = False) -> bool:
+    # Windows 上 fstat 的 ctime 可能与 lstat 不同。只在两边都来自路径时比较。
+    return (
+        stat.S_ISREG(now.st_mode)
+        and not _link_stat(now)
+        and os.path.samestat(before, now)
+        and before.st_size == now.st_size
+        and before.st_mtime_ns == now.st_mtime_ns
+        and (by_fd or before.st_ctime_ns == now.st_ctime_ns)
+    )
 
+
+def _cache_tag(name: str, info: os.stat_result, sha: str) -> bytes:
+    # Windows 的设备号和文件 ID 可能超出 SQLite 整数范围。把实测摘要也纳入指纹，
+    # 使缓存中偶然损坏的摘要不能直接充当“命中”。缓存不能检测元数据未变的内容损坏。
+    fields = (name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, sha)
+    return hashlib.blake2s(repr(fields).encode(), digest_size=16).digest()
+
+
+def _load_cache(path: Path, emit: Callable[[str], None]) -> HashCache:
+    try:
+        if path.exists():
+            with closing(open_index(path)) as db:
+                return {name: (tag, sha, index_tag) for name, tag, sha, index_tag in
+                        db.execute("SELECT tar_path, tag, sha256, index_tag FROM hashes")}
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        emit(f"[CACHE_WARNING] 无法读取哈希缓存，将重新计算：{exc}")
+    return {}
+
+
+def _save_cache(path: Path, records: HashCache, emit: Callable[[str], None]) -> None:
+    try:
+        if is_link(path.parent) or is_link(path):
+            raise OSError("缓存目录及文件不能是链接")
+        path.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            stage = Path(temp) / path.name
+            with closing(sqlite3.connect(stage)) as db:
+                db.execute("CREATE TABLE hashes (tar_path TEXT PRIMARY KEY, tag BLOB, sha256 TEXT, index_tag BLOB)")
+                db.executemany("INSERT INTO hashes VALUES (?, ?, ?, ?)",
+                               ((name, *record) for name, record in records.items()))
+                db.commit()
+            stage.replace(path)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        emit(f"[CACHE_WARNING] 无法保存哈希缓存，下次检查可能需要重新计算：{exc}")
+
+
+def _hash_tar(path: Path, before: os.stat_result, advance: Callable[[int], None] | None = None) -> str | None:
     digest = hashlib.sha256()
     size = 0
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
-        if not unchanged(os.fstat(stream.fileno())):
+        if not same_tar(before, os.fstat(stream.fileno()), by_fd=True):
             return None
-        while chunk := stream.read(4 * 1024 * 1024):
-            size += len(chunk)
+        buffer = memoryview(bytearray(min(4 * 1024 * 1024, before.st_size + 1)))
+        while n := stream.readinto(buffer):
+            size += n
             if size > before.st_size:
                 return None
-            digest.update(chunk)
-        if size != before.st_size or not unchanged(os.fstat(stream.fileno())):
+            digest.update(buffer[:n])
+            if advance is not None:
+                advance(n)
+        if size != before.st_size or not same_tar(before, os.fstat(stream.fileno()), by_fd=True):
             return None
-    # 同时检查路径，防止扫描中途文件被替换而旧句柄仍可读。
-    after = path.lstat()
-    if not unchanged(after) or before.st_ctime_ns != after.st_ctime_ns:
-        return None
     return digest.hexdigest()
 
 
@@ -128,19 +178,27 @@ def _index_entries(db: sqlite3.Connection, source: Path) -> int:
 
 
 def _index_tar(root: Path, path: Path, info: os.stat_result, sha: str,
-               emit: Callable[[str], None]) -> None:
+               emit: Callable[[str], None], cached_tag: bytes | None = None) -> bytes | None:
     """先写临时文件，完成后再发布。索引失败不改变仓库校验结果。"""
     folder = root / "index"
     target = folder / (sha + ".sqlite3")
     location = path.relative_to(root).as_posix()
     try:
-        if is_link(folder) or is_link(target):
-            raise OSError("索引目录及文件不能是链接")
-        folder.mkdir(exist_ok=True)
-        if _has_index(target, sha):
-            return
+        if is_link(folder):
+            raise OSError("索引目录不能是链接")
+        # 无变化时只需一次 stat，不必打开每个 SQLite。版本或元数据变化时重新核对。
+        try:
+            index_info = target.lstat()
+        except FileNotFoundError:
+            folder.mkdir(exist_ok=True)
+        else:
+            if _link_stat(index_info) or not stat.S_ISREG(index_info.st_mode):
+                raise OSError("索引必须是普通文件")
+            tag = _cache_tag(str(INDEX_VERSION), index_info, sha)
+            if (index_info.st_ino and cached_tag == tag) or _has_index(target, sha):
+                return tag
         emit(f"生成目录索引  {location}")
-        if path.resolve(strict=True) != path:
+        if path.resolve(strict=True) != path or not same_tar(info, path.lstat()):
             raise OSError("文件路径已变化，请重新检查")
         with tempfile.TemporaryDirectory(dir=folder) as temp:
             stage = Path(temp) / "index.sqlite3"
@@ -150,27 +208,21 @@ def _index_tar(root: Path, path: Path, info: os.stat_result, sha: str,
                 skipped = _index_entries(db, path)
                 db.commit()
             after = path.lstat()
-            if (not os.path.samestat(info, after) or info.st_mtime_ns != after.st_mtime_ns
-                    or info.st_size != after.st_size):
+            if not same_tar(info, after):
                 raise OSError("生成索引期间文件已变化，请重新检查")
             stage.replace(target)
         if skipped:
             emit(f"[INDEX_WARNING] {location}  未展示 {skipped} 个绝对路径或含 .. 的条目")
-    except (tarfile.TarError, OSError, sqlite3.Error, ValueError, OverflowError, RecursionError) as exc:
-        emit(f"[INDEX_WARNING] {location}  无法生成目录预览：{exc}")
+        return _cache_tag(str(INDEX_VERSION), target.lstat(), sha)
+    except Exception as exc:
+        # 可选索引独立于文件校验。损坏的压缩流可能抛出 EOFError 或各压缩模块的异常。
+        emit(f"[INDEX_WARNING] {location}  无法生成目录预览：{type(exc).__name__} {exc}")
+        return None
 
 
-def scan_rawdata(
-    root: Path,
-    error: ReportError,
-    progress: Callable[[str], None] | None = None,
-    *,
-    verify_hashes: bool = True,
-    index_log: Callable[[str], None] | None = None,
-) -> Inventory:
+def _find_tars(root: Path, error: ReportError) -> dict[str, os.stat_result]:
     raw = root / "rawdata"
-    result: Inventory = {}
-    first_seen: dict[str, str] = {}
+    result = {}
 
     def inspect(path: Path) -> os.stat_result | None:
         location = path.relative_to(root).as_posix()
@@ -213,27 +265,119 @@ def scan_rawdata(
             if not stat.S_ISREG(info.st_mode) or path.suffix != ".tar":
                 error("INVALID_TAR", location, "分组下只允许直接存放以小写 .tar 结尾的普通文件")
                 continue
-            if not verify_hashes:
-                # 仅供服务端快速加载目录。检查器始终走下面的完整哈希校验。
-                result[path.relative_to(raw).as_posix()] = (info.st_size, None)
-                continue
-            if progress is not None:
-                progress(location)
+            result[path.relative_to(raw).as_posix()] = info
+    return result
+
+
+def _hash_pending(root: Path, tars: dict[str, os.stat_result], names: list[str], jobs: int,
+                  emit: Callable[[str], None]) -> dict[str, str | None | OSError]:
+    total = sum(tars[name].st_size for name in names)
+    done = 0
+    started = last = monotonic()
+    lock = Lock()
+    cancelled = Event()
+
+    def advance(n: int) -> None:
+        nonlocal done, last
+        if cancelled.is_set():
+            raise CancelledError
+        with lock:
+            done += n
+            now = monotonic()
+            if now - last >= 2:
+                rate = done / (now - started)
+                emit(f"SHA-256  {done / total:.1%}  {rate / 2**20:.1f} MiB/s  "
+                     f"预计剩余 {(total - done) / rate:.0f} 秒")
+                last = now
+
+    def compute(name: str):
+        try:
+            return _hash_tar(root / "rawdata" / name, tars[name], advance)
+        except OSError as exc:
+            return exc.with_traceback(None)
+
+    if jobs == 1 or len(names) < 2:
+        results = {name: compute(name) for name in names}
+    else:
+        results = {}
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            # 每批只提交有限数量的 Future，按扫描顺序汇总错误。
+            batch = 8 * jobs
             try:
-                sha = _hash_tar(path, info)
-            except OSError as exc:
-                error("TAR_READ_ERROR", location, f"读取文件失败：{exc}")
-                continue
-            if sha is None:
+                for i in range(0, len(names), batch):
+                    chunk = names[i:i + batch]
+                    results.update(zip(chunk, pool.map(compute, chunk)))
+            finally:
+                # Ctrl+C 时让其他工作线程也在当下的块读取完成后退出。
+                cancelled.set()
+    if names:
+        elapsed = max(1e-6, monotonic() - started)
+        emit(f"SHA-256  已读 {done / 2**20:.2f} MiB  {done / 2**20 / elapsed:.1f} MiB/s  "
+             f"耗时 {elapsed:.2f} 秒")
+    return results
+
+
+def scan_rawdata(
+    root: Path,
+    error: ReportError,
+    progress: Callable[[str], None] | None = None,
+    *,
+    verify_hashes: bool = True,
+    index_log: Callable[[str], None] | None = None,
+    fullcheck: bool = False,
+    jobs: int = 1,
+    snapshot: Snapshot | None = None,
+) -> Inventory:
+    tars = _find_tars(root, error)
+    if snapshot is not None:
+        snapshot.archives = tars
+    if not verify_hashes:
+        # 仅供 HTTP 服务的只读启动使用，不访问缓存也不生成索引。
+        return {name: (info.st_size, None) for name, info in tars.items()}
+
+    emit = progress or (lambda _: None)
+    cache_path = root / "index" / "cache.sqlite3"
+    old = {} if fullcheck else _load_cache(cache_path, emit)
+    pending = []
+    for name, info in tars.items():
+        tag, sha, _ = old.get(name, (None, None, None))
+        if (not info.st_ino or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
+                or tag != _cache_tag(name, info, sha)):
+            pending.append(name)
+    emit(f"TAR 共 {len(tars)} 个，复用 {len(tars) - len(pending)} 个哈希，待计算 {len(pending)} 个")
+    hashes = _hash_pending(root, tars, pending, jobs, emit)
+
+    index_started = monotonic()
+    result: Inventory = {}
+    updated: HashCache = {}
+    first_seen: dict[str, str] = {}
+    for name, info in tars.items():
+        location = "rawdata/" + name
+        path = root / location
+        sha = hashes[name] if name in hashes else old[name][1]
+        if isinstance(sha, OSError):
+            error("TAR_READ_ERROR", location, f"读取文件失败：{sha}")
+            continue
+        index_tag = old[name][2] if name not in hashes else None
+        if sha and sha not in first_seen and index_log is not None:
+            index_tag = _index_tar(root, path, info, sha, index_log, index_tag)
+        # SHA-256 或索引生成期间的换包不能被写回缓存。
+        try:
+            if sha is None or not same_tar(info, path.lstat()):
                 error("TAR_CHANGED", location, "扫描期间文件发生变化，请在写入完成后重新检查")
                 continue
-            if sha in first_seen:
-                error("DUPLICATE_TAR", location, f"与 {first_seen[sha]} 的 SHA-256 相同，请核对两份文件：{sha}")
-            else:
-                first_seen[sha] = location
-            result[path.relative_to(raw).as_posix()] = (info.st_size, sha)
-            if index_log is not None:
-                _index_tar(root, path, info, sha, index_log)
+        except OSError as exc:
+            error("TAR_READ_ERROR", location, f"读取文件失败：{exc}")
+            continue
+        if sha in first_seen:
+            error("DUPLICATE_TAR", location, f"与 {first_seen[sha]} 的 SHA-256 相同，请核对两份文件：{sha}")
+        else:
+            first_seen[sha] = location
+        result[name] = (info.st_size, sha)
+        updated[name] = (_cache_tag(name, info, sha), sha, index_tag)
+    if old != updated:
+        _save_cache(cache_path, updated, emit)
+    emit(f"目录索引与缓存  耗时 {monotonic() - index_started:.2f} 秒")
     return result
 
 
@@ -416,7 +560,10 @@ def check_manifests(
     return count
 
 
-def run(root: Path, log: TextIO) -> int:
+def run(root: Path, log: TextIO, *, fullcheck: bool = False, jobs: int = 1,
+        snapshot: Snapshot | None = None) -> int:
+    root = root.resolve(strict=True)
+    started = monotonic()
     errors = 0
 
     def emit(message: str) -> None:
@@ -429,45 +576,66 @@ def run(root: Path, log: TextIO) -> int:
         errors += 1
         emit(f"[{code}] {location}  {detail}")
 
-    emit(f"检查开始  {datetime.now():%Y-%m-%d %H:%M:%S}  {root}")
+    mode = "完整" if fullcheck else "增量"
+    emit(f"{mode}检查开始  {datetime.now():%Y-%m-%d %H:%M:%S}  {root}")
     emit(f"日志  {log.name}")
-    files = scan_rawdata(root, error, lambda path: emit(f"计算 SHA-256  {path}"), index_log=emit)
+    files = scan_rawdata(root, error, emit, index_log=emit, fullcheck=fullcheck, jobs=jobs,
+                         snapshot=snapshot)
     # 日志中的每行 TAR 记录都可直接用作 rawdata_list 条目。
     for tar, (size, sha) in files.items():
         ref = {"tar_path": tar, "sha256": sha, "size": size}
         print("[TAR]", json.dumps(ref, ensure_ascii=False), file=log)
     log.flush()
-    count = check_manifests(root, files, error)
+    if snapshot is not None:
+        snapshot.manifests.clear()
+    count = check_manifests(root, files, error, store=snapshot.manifests if snapshot else None)
     result = "检查不通过" if errors else "检查通过"
-    emit(f"{result}  已计算哈希 {len(files)} 个 TAR，读取 {count} 份清单，发现 {errors} 个错误。")
+    emit(f"{result}  已核对 {len(files)} 个 TAR，读取 {count} 份清单，发现 {errors} 个错误，"
+         f"耗时 {monotonic() - started:.2f} 秒。")
     return 1 if errors else 0
+
+
+def run_logged(root: Path, *, fullcheck: bool = False, jobs: int = 1, dest: Path | None = None,
+               snapshot: Snapshot | None = None) -> int:
+    """检查器与开服共用的检查和日志入口。"""
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError(f"仓库根路径必须是目录：{root}")
+    if dest is None:
+        if is_link(root / "logs"):
+            raise ValueError("默认日志目录不能是链接，请用 --log 指定其他位置")
+        dest = root / "logs" / f"check-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
+    log_path = dest.resolve()
+    # 检查原路径和真实路径，避免把日志追加到数据、缓存或它们的硬链接。
+    for path in (dest.absolute(), log_path):
+        if any(path.is_relative_to(root / name) for name in ("rawdata", "manifest", "index")):
+            raise ValueError("日志不能放在 rawdata、manifest 或 index 内")
+    if log_path == Path(__file__).resolve() or is_link(dest):
+        raise ValueError("日志路径不能指向检查程序或符号链接")
+    if log_path.exists() and (not log_path.is_file() or log_path.stat().st_nlink > 1):
+        raise ValueError("日志必须是独立的普通文件")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
+        return run(root, log, fullcheck=fullcheck, jobs=jobs, snapshot=snapshot)
+
+
+def add_jobs_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-j", "--jobs", type=int, choices=range(1, 33), metavar="N", default=1,
+                        help="并行计算不同 TAR 的哈希，1 至 32 个工作线程，默认 1")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo", type=Path, nargs="?", default=Path(__file__).resolve().parent,
+    parser.add_argument("repo", nargs="?", type=Path, default=Path(__file__).resolve().parent,
                         help="含 rawdata 和 manifest 的仓库根目录，默认为脚本所在目录")
     parser.add_argument("--log", type=Path, help="指定追加写入的 UTF-8 日志文件，默认在仓库 logs 目录新建")
+    parser.add_argument("--fullcheck", action="store_true", help="重算全部 TAR 的 SHA-256，默认复用未变文件的哈希")
+    add_jobs_option(parser)
     args = parser.parse_args()
     try:
-        root = args.repo.resolve(strict=True)
-        if not root.is_dir():
-            parser.error(f"仓库根路径必须是目录：{root}")
-        if args.log is None and is_link(root / "logs"):
-            parser.error("默认日志目录不能是链接，请用 --log 指定其他位置")
-        dest = args.log or root / "logs" / f"check-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
-        log_path = dest.resolve()
-        # 检查原路径和真实路径，避免把日志追加到仓库文件或它们的硬链接。
-        for path in (dest.absolute(), log_path):
-            if any(path.is_relative_to(root / name) for name in ("rawdata", "manifest")):
-                parser.error("日志不能放在 rawdata 或 manifest 内")
-        if log_path == Path(__file__).resolve() or is_link(dest):
-            parser.error("日志路径不能指向检查程序或符号链接")
-        if log_path.exists() and (not log_path.is_file() or log_path.stat().st_nlink > 1):
-            parser.error("日志必须是独立的普通文件")
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
-            return run(root, log)
+        return run_logged(args.repo, fullcheck=args.fullcheck, jobs=args.jobs, dest=args.log)
+    except ValueError as exc:
+        parser.error(str(exc))
     except (OSError, RuntimeError) as exc:
         print(f"[IO_ERROR] 检查未完成，无法访问仓库或日志文件：{exc}", file=sys.stderr)
         return 2
