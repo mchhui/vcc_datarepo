@@ -1,3 +1,69 @@
+下载一个资源包
+
+只需 Python 3.10 或更高版本。先在仓库外的工作目录保存一份 client.py，
+再到网页中点资源包 JSON 旁边的“复制链接”。将下面的地址换成实际地址。
+只从可信服务获取并运行脚本。Windows 可将 curl 换成 curl.exe。
+
+    curl -fO http://127.0.0.1:8765/client.py
+    python client.py get http://127.0.0.1:8765/manifest/toy-shapes.json -o data
+
+终端最后一行是可以直接使用的目录。示例为 data/toy-shapes。
+-o 传父目录，默认当前目录。中断后重新执行原命令即可续传。
+
+    python client.py list http://127.0.0.1:8765/
+    python client.py info http://127.0.0.1:8765/manifest/toy-shapes.json
+
+list 列出包名和清单链接。info 只查看清单，两者都不下载 TAR。
+训练脚本可以直接导入同一份 client.py。
+
+    from client import fetch
+    root = fetch("http://127.0.0.1:8765/manifest/toy-shapes.json", "data")
+    print(root / "labels.csv")
+
+fetch 返回 pathlib.Path。默认不打印，可用 progress=print 查看进度。
+list_bundles(站点地址) 返回带完整清单链接的列表，info(清单链接) 返回字典。
+失败抛出 DataRepoError，异常的 code 属性是错误类别。
+
+
+客户端选项
+
+    -j 2          限制下载并发数，范围 1 到 16，默认最多 4 路
+    --keep        保留原始 TAR，同时解包
+    --no-extract  仅保存 TAR
+    --json        供脚本和 Agent 使用，三个命令均支持
+
+对应 fetch 的关键字参数为 jobs=2、keep=True、extract=False。
+保留的归档按原分组存放在父目录下的 <包名>.tars 文件夹内。
+先只下载后再运行普通 get，会复用本地归档，解包前重新核对 SHA-256。
+
+多个 TAR 可以同时下载。每份 TAR 校验通过后，客户端按清单顺序解包，
+同时继续下载后面的 TAR。所有文件先在父目录中的 .datarepo 下准备，
+成功后再发布。请为所有 TAR 和解包结果之和预留空间。
+
+每个包只有一个输出目录。合并全部 TAR 后，若顶层只有一个与包
+完全同名的目录，直接将它作为输出目录。例如两份 TAR 分别包含
+toy-shapes/points/ 和 toy-shapes/labels.csv，最终得到
+data/toy-shapes/points/ 和 data/toy-shapes/labels.csv。
+若其中另有顶层说明文件，会保留说明文件和整个 toy-shapes/ 子目录。
+不同名目录、内部同名嵌套均原样保留。清单的 path 只决定网页位置。
+
+解包仅创建普通文件和目录。遇到越界路径、链接、特殊文件或同名文件
+冲突会停止，不覆盖已有内容。需要自行处理原始归档时可用 --no-extract。
+同一父目录下同一包同时只允许一个任务。遇到版本或目录冲突，换一个
+-o 父目录，或自行移走旧目录后重试。
+
+每次都会读取清单。相同版本完成后再运行，按完成记录复用目录，
+不会逐个核对已解包文件。要重新下载，换用空的父目录即可。
+.datarepo 存放断点、完成记录和锁文件。清理它会丢失断点和完成记录，
+已有数据目录不会被自动接管。
+
+普通命令的进度写到标准错误。加 --json 后，标准输出为一个 JSON 对象。
+成功时 ok 为 true。get 的 path 是结果绝对路径，cached 表示直接复用
+已完成的结果，verified 表示本次核对过 TAR 的 SHA-256。失败时
+ok 为 false，并提供 code 和 message。退出码 0 成功，1 运行失败，
+2 用法错误，130 表示收到 Ctrl+C。
+
+
 启动与更新
 
 在项目目录运行，使用 Python 3.10 或更高版本，无需安装依赖。
@@ -161,7 +227,7 @@ HTTP 只读地址，支持 GET 和 HEAD
     /rawdata/toy-shapes/points.tar 支持单段 Range 和基于 ETag 的 If-Range
     /overview.txt                  全部自述
     /readme.txt                    本文档
-    /client.py                     轻量客户端源码，当前为空
+    /client.py                     单文件 Python 下载器，可直接保存使用
 
 上面两个 /inside/ 地址中的 SHA-256 都是整个 TAR 的哈希值。
 单文件下载支持断点续传。Range 的起点 0 对应单个文件的第一个字节。
