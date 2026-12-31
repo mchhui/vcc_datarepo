@@ -1,8 +1,10 @@
 下载一个资源包
 
-只需 Python 3.10 或更高版本。先在仓库外的工作目录保存一份 client.py，
-再到网页中点资源包 JSON 旁边的“复制链接”。将下面的地址换成实际地址。
-只从可信服务获取并运行脚本。Windows 可将 curl 换成 curl.exe。
+只需 Python 3.10 或更高版本。在网页中点“轻量客户端”，再点旁边出现的
+“下载”，将 client.py 保存到仓库外的工作目录。也可以用下面的 curl 命令
+保存脚本。Windows 可将 curl 换成 curl.exe。只从可信服务获取并运行脚本。
+
+进入资源包，点 JSON 旁的“复制链接”，将下面示例中的清单地址换成它。
 
     curl -fO http://127.0.0.1:8765/client.py
     python client.py get http://127.0.0.1:8765/manifest/toy-shapes.json -o data

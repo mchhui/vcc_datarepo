@@ -29,6 +29,7 @@ $rows
     <button type="button" onclick="showText('/overview.txt')">大纲</button>
     <button type="button" onclick="showText('/readme.txt')">维护文档</button>
     <button type="button" onclick="showText('/client.py')">轻量客户端</button>
+    <small><a id="save" href="/client.py" download="client.py" hidden>下载</a></small>
   </td></tr>
   <tr><td></td><td>
     <textarea id="text" rows="24" cols="44" readonly aria-label="文档内容"></textarea>
@@ -37,6 +38,7 @@ $rows
 <script>
 const panel = document.getElementById("text");
 const directory = document.getElementById("directory");
+const save = document.getElementById("save");
 let selected;
 
 async function copyUrl(url) {
@@ -76,11 +78,13 @@ directory.addEventListener("click", async event => {
 
 async function showText(url) {
   selected = url;
+  save.hidden = true;
   let text;
   try {
     const response = await fetch(url);
     if (!response.ok) throw new Error();
     text = await response.text();
+    if (selected === url && url === "/client.py") save.hidden = false;
   } catch {
     text = "无法读取 " + url;
   }
